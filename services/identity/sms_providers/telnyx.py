@@ -28,6 +28,16 @@ class TelnyxProvider(BaseSMSProvider):
                         "text": message,
                         "messaging_profile_id": s.telnyx_messaging_profile_id,
                         "type": "SMS",
+                        **(
+                            {
+                                "webhook_url": (
+                                    f"{s.sms_delivery_webhook_base_url}"
+                                    "/api/v1/identity/webhooks/telnyx"
+                                )
+                            }
+                            if s.sms_delivery_webhook_base_url
+                            else {}
+                        ),
                     },
                     headers={"Authorization": f"Bearer {s.telnyx_api_key}"},
                 )

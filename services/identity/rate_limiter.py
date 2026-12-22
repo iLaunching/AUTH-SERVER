@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-
 import structlog
 from fastapi import HTTPException, status
 
@@ -13,66 +11,101 @@ from .settings import get_identity_settings
 logger = structlog.get_logger()
 
 
+async def _increment(key: str, ttl_seconds: int, limit: int, *, code: str, message: str, label: str) -> None:
+    try:
+        count = await incr_with_ttl(key, ttl_seconds)
+    except Exception as exc:
+        logger.error("[RateLimit] Redis error — failing open", scope=label, error=str(exc))
+        return
+    if count > limit:
+        logger.warning("[RateLimit] exceeded", scope=label, count=count, limit=limit)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"error": message, "code": code},
+        )
+
+
+async def check_send_limits(ip: str | None, phone: str | None, user_id: str | None = None) -> None:
+    """Limit requests that ask the provider to send an SMS."""
+    s = get_identity_settings()
+    keys = redis_keys()
+    if ip:
+        await _increment(
+            keys.rate_ip(ip, "send"),
+            s.ttl_rate_limit_ip,
+            s.rate_limit_ip_max,
+            code="RATE_LIMIT_IP",
+            message="Too many requests. Try again later.",
+            label="send_ip",
+        )
+    if user_id:
+        await _increment(
+            keys.rate_user(user_id, "send"),
+            s.ttl_rate_limit_user,
+            s.rate_limit_user_max,
+            code="RATE_LIMIT_USER",
+            message="Too many requests. Try again later.",
+            label="send_user",
+        )
+    if phone:
+        await _increment(
+            keys.rate_phone(phone),
+            s.ttl_rate_limit_phone,
+            s.rate_limit_phone_max_per_day,
+            code="RATE_LIMIT_PHONE",
+            message="Too many attempts for this number. Try again tomorrow.",
+            label="send_phone",
+        )
+
+
+async def check_confirm_limits(ip: str | None, user_id: str | None = None) -> None:
+    """Limit code submissions separately from SMS sends."""
+    s = get_identity_settings()
+    keys = redis_keys()
+    if ip:
+        await _increment(
+            keys.rate_ip(ip, "confirm"),
+            s.ttl_rate_limit_ip,
+            s.rate_limit_confirm_ip_max,
+            code="RATE_LIMIT_IP",
+            message="Too many requests. Try again later.",
+            label="confirm_ip",
+        )
+    if user_id:
+        await _increment(
+            keys.rate_user(user_id, "confirm"),
+            s.ttl_rate_limit_user,
+            s.rate_limit_confirm_user_max,
+            code="RATE_LIMIT_USER",
+            message="Too many requests. Try again later.",
+            label="confirm_user",
+        )
+
+
+async def check_lookup_limits(ip: str | None, user_id: str | None = None) -> None:
+    """Limit phone lookups separately from SMS sends."""
+    s = get_identity_settings()
+    keys = redis_keys()
+    if ip:
+        await _increment(
+            keys.rate_ip(ip, "lookup"),
+            s.ttl_rate_limit_ip,
+            s.rate_limit_lookup_ip_max,
+            code="RATE_LIMIT_IP",
+            message="Too many requests. Try again later.",
+            label="lookup_ip",
+        )
+    if user_id:
+        await _increment(
+            keys.rate_user(user_id, "lookup"),
+            s.ttl_rate_limit_user,
+            s.rate_limit_lookup_user_max,
+            code="RATE_LIMIT_USER",
+            message="Too many requests. Try again later.",
+            label="lookup_user",
+        )
+
+
 async def check_limits(ip: str | None, phone: str | None, user_id: str | None = None) -> None:
-    await asyncio.gather(
-        _check_ip(ip),
-        _check_phone(phone),
-        _check_user(user_id),
-    )
-
-
-async def _check_ip(ip: str | None) -> None:
-    if not ip:
-        return
-    s = get_identity_settings()
-    try:
-        count = await incr_with_ttl(redis_keys().rate_ip(ip), s.ttl_rate_limit_ip)
-        if count > s.rate_limit_ip_max:
-            logger.warning("[RateLimit] IP exceeded", ip=ip, count=count)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={"error": "Too many requests. Try again later.", "code": "RATE_LIMIT_IP"},
-            )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("[RateLimit] Redis error on IP check — failing open", error=str(exc))
-
-
-async def _check_phone(phone: str | None) -> None:
-    if not phone:
-        return
-    s = get_identity_settings()
-    try:
-        count = await incr_with_ttl(redis_keys().rate_phone(phone), s.ttl_rate_limit_phone)
-        if count > s.rate_limit_phone_max_per_day:
-            logger.warning("[RateLimit] Phone exceeded", phone=phone, count=count)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "Too many attempts for this number. Try again tomorrow.",
-                    "code": "RATE_LIMIT_PHONE",
-                },
-            )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("[RateLimit] Redis error on phone check — failing open", error=str(exc))
-
-
-async def _check_user(user_id: str | None) -> None:
-    if not user_id:
-        return
-    s = get_identity_settings()
-    try:
-        count = await incr_with_ttl(redis_keys().rate_user(user_id), s.ttl_rate_limit_user)
-        if count > s.rate_limit_user_max:
-            logger.warning("[RateLimit] User exceeded", user_id=user_id, count=count)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={"error": "Too many requests. Try again later.", "code": "RATE_LIMIT_USER"},
-            )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("[RateLimit] Redis error on user check — failing open", error=str(exc))
+    """Compatibility wrapper for SMS send limits."""
+    await check_send_limits(ip, phone, user_id)

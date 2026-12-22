@@ -11,15 +11,19 @@ class PlivoProvider(BaseSMSProvider):
     async def send_sms(self, to: str, message: str) -> SMSResult:
         s = get_identity_settings()
         url = f"https://api.plivo.com/v1/Account/{s.plivo_auth_id}/Message/"
+        payload = {
+            "src": s.plivo_from_number.lstrip("+"),
+            "dst": to.lstrip("+"),
+            "text": message,
+        }
+        if s.sms_delivery_webhook_base_url:
+            payload["url"] = f"{s.sms_delivery_webhook_base_url}/api/v1/identity/webhooks/plivo"
+            payload["method"] = "POST"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(
                     url,
-                    json={
-                        "src": s.plivo_from_number.lstrip("+"),
-                        "dst": to.lstrip("+"),
-                        "text": message,
-                    },
+                    json=payload,
                     auth=(s.plivo_auth_id, s.plivo_auth_token),
                 )
 

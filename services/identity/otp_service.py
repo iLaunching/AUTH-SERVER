@@ -14,6 +14,7 @@ from fastapi import HTTPException, status
 
 from .redis_helpers import delete, keys as redis_keys
 from .settings import get_identity_settings
+from .delivery_receipts import record_provider_acceptance
 from .sms_providers import get_sms_provider
 
 logger = structlog.get_logger()
@@ -139,6 +140,12 @@ async def send_otp(
             ex=s.ttl_otp,
         )
 
+    await record_provider_acceptance(
+        request_id=request_id,
+        provider=provider_name,
+        message_id=result.message_id,
+    )
+
     logger.info(
         "otp_sms_dispatch_ok",
         request_id=request_id,
@@ -156,7 +163,12 @@ async def send_otp(
     return request_id
 
 
-async def verify_otp(request_id: str, submitted_code: str) -> tuple[str, str | None]:
+async def verify_otp(
+    request_id: str,
+    submitted_code: str,
+    *,
+    user_id: str | None = None,
+) -> tuple[str, str | None]:
     s = get_identity_settings()
     from config.database import get_redis
 
@@ -185,6 +197,17 @@ async def verify_otp(request_id: str, submitted_code: str) -> tuple[str, str | N
         country_code=raw_dict.get("country_code"),
         user_id=raw_dict.get("user_id"),
     )
+
+    if user_id and record.user_id and record.user_id != user_id:
+        logger.warning(
+            "otp_user_mismatch",
+            request_id=request_id,
+            phone_tail=_phone_tail(record.phone),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": "Code has expired or does not exist.", "code": "OTP_EXPIRED"},
+        )
 
     if record.attempts >= s.otp_max_attempts:
         await delete(redis_keys().otp(request_id))

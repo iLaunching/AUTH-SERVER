@@ -11,11 +11,14 @@ class TwilioProvider(BaseSMSProvider):
     async def send_sms(self, to: str, message: str) -> SMSResult:
         s = get_identity_settings()
         url = f"https://api.twilio.com/2010-04-01/Accounts/{s.twilio_account_sid}/Messages.json"
+        data = {"From": s.twilio_from_number, "To": to, "Body": message}
+        if s.sms_delivery_webhook_base_url:
+            data["StatusCallback"] = f"{s.sms_delivery_webhook_base_url}/api/v1/identity/webhooks/twilio"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(
                     url,
-                    data={"From": s.twilio_from_number, "To": to, "Body": message},
+                    data=data,
                     auth=(s.twilio_account_sid, s.twilio_auth_token),
                 )
 

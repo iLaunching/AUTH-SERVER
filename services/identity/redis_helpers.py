@@ -29,14 +29,14 @@ class IdentityKeys:
     def attest_challenge(self, challenge: str) -> str:
         return f"{self._p}attest:{challenge}"
 
-    def rate_ip(self, ip: str) -> str:
-        return f"{self._p}rl:ip:{ip}"
+    def rate_ip(self, ip: str, scope: str = "send") -> str:
+        return f"{self._p}rl:{scope}:ip:{ip}"
 
     def rate_phone(self, phone: str) -> str:
         return f"{self._p}rl:phone:{phone}"
 
-    def rate_user(self, user_id: str) -> str:
-        return f"{self._p}rl:user:{user_id}"
+    def rate_user(self, user_id: str, scope: str = "send") -> str:
+        return f"{self._p}rl:{scope}:user:{user_id}"
 
     def active_otp_for_user(self, user_id: str) -> str:
         """Points at the current `request_id` for this user's in-flight SMS OTP (one bind at a time per user)."""

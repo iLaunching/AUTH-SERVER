@@ -17,7 +17,7 @@ from config.database import async_session_maker
 from .challenge_service import consume_challenge
 from .otp_service import send_otp, verify_otp
 from .phone_validator import region_code_for_e164, validate_and_normalise
-from .rate_limiter import check_limits
+from .rate_limiter import check_confirm_limits, check_lookup_limits, check_send_limits
 from .redis_helpers import delete, get_json, keys as redis_keys, set_json
 from .schemas import (
     BindPhoneResponse,
@@ -42,8 +42,6 @@ async def start_binding(
     attest_key_hash: str | None = None,
     attest_challenge: str | None = None,
 ) -> BindPhoneResponse:
-    await check_limits(ip, raw_phone, user_id)
-
     e164, iso_region = validate_and_normalise(raw_phone, region)
 
     existing = await _get_identity_from_db(user_id)
@@ -56,6 +54,7 @@ async def start_binding(
         )
 
     await _assert_phone_is_free(e164, user_id)
+    await check_send_limits(ip, e164, user_id)
 
     if attest_passed:
         if not attest_challenge:
@@ -134,9 +133,9 @@ async def confirm_binding(
     code: str,
     ip: str | None,
 ) -> ConfirmOTPResponse:
-    await check_limits(ip, None, user_id)
+    await check_confirm_limits(ip, user_id)
 
-    real_phone, otp_country_code = await verify_otp(request_id, code)
+    real_phone, otp_country_code = await verify_otp(request_id, code, user_id=user_id)
     iso_cc = otp_country_code or region_code_for_e164(real_phone)
 
     await _assert_phone_is_free(real_phone, user_id)
@@ -191,8 +190,21 @@ async def resend_otp(
     ip: str | None,
     region: str = "GB",
 ) -> str:
-    await check_limits(ip, raw_phone, user_id)
     e164, iso_region = validate_and_normalise(raw_phone, region)
+
+    existing = await _get_identity_from_db(user_id)
+    if existing:
+        logger.info("[Identity] Resend skipped; already bound", user_id=user_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "This account already has a verified phone number.",
+                "code": "ALREADY_BOUND",
+            },
+        )
+
+    await _assert_phone_is_free(e164, user_id)
+    await check_send_limits(ip, e164, user_id)
     request_id = secrets.token_urlsafe(24)
     await _upsert_attempt(
         user_id=user_id,
@@ -256,6 +268,20 @@ async def revoke_identity(user_id: str) -> None:
         await session.commit()
 
     await delete(redis_keys().identity(user_id))
+    if async_session_maker:
+        async with async_session_maker() as session:
+            rows = await session.execute(
+                text(
+                    """
+                    SELECT real_phone FROM phone_identities
+                    WHERE user_id = CAST(:uid AS uuid)
+                    """
+                ),
+                {"uid": user_id},
+            )
+            phones = [row[0] for row in rows.fetchall()]
+        for phone in phones:
+            await delete(redis_keys().phone_owner(phone))
     logger.info("[Identity] Revoked", user_id=user_id)
 
 
@@ -285,9 +311,7 @@ async def lookup_phones(
 ) -> dict:
     """Resolve E.164 phones to user_id for registered (non-revoked) identities only."""
     from .phone_validator import validate_and_normalise
-    from .rate_limiter import check_limits
-
-    await check_limits(ip=ip, phone=None, user_id=requester_user_id)
+    await check_lookup_limits(ip=ip, user_id=requester_user_id)
 
     matches: list[dict] = []
     misses: list[dict] = []
@@ -315,22 +339,67 @@ async def lookup_phones(
     return {"matches": matches, "misses": misses}
 
 
-async def _owner_user_id_for_phone(real_phone: str) -> str | None:
+async def _release_orphaned_identity(real_phone: str) -> None:
+    """Revoke an active identity whose user account no longer exists."""
+    if not async_session_maker:
+        return
     try:
-        cached = await get_json(redis_keys().phone_owner(real_phone))
-    except Exception:
-        cached = None
-    if cached and cached.get("user_id"):
-        return str(cached["user_id"])
+        async with async_session_maker() as session:
+            result = await session.execute(
+                text(
+                    """
+                    UPDATE phone_identities pi
+                    SET revoked_at = NOW()
+                    WHERE pi.real_phone = :p
+                      AND pi.revoked_at IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM users u WHERE u.id = pi.user_id
+                      )
+                    RETURNING pi.user_id::text AS user_id
+                    """
+                ),
+                {"p": real_phone},
+            )
+            released = [row[0] for row in result.fetchall()]
+            await session.commit()
+    except Exception as exc:
+        logger.error("[Identity] Could not check orphaned phone identity", error=str(exc))
+        return
+
+    if released:
+        try:
+            await delete(redis_keys().phone_owner(real_phone))
+            for owner_id in released:
+                await delete(redis_keys().identity(owner_id))
+        except Exception as exc:
+            logger.error("[Identity] Could not clear orphaned phone cache", error=str(exc))
+        logger.info(
+            "[Identity] Released phone identity for deleted account",
+            released_user_count=len(released),
+        )
+
+
+async def _owner_user_id_for_phone(real_phone: str) -> str | None:
+    await _release_orphaned_identity(real_phone)
 
     if not async_session_maker:
+        try:
+            cached = await get_json(redis_keys().phone_owner(real_phone))
+        except Exception:
+            cached = None
+        if cached and cached.get("user_id"):
+            return str(cached["user_id"])
         return None
+
     async with async_session_maker() as session:
         result = await session.execute(
             text(
                 """
-                SELECT user_id::text AS user_id FROM phone_identities
-                WHERE real_phone = :p AND revoked_at IS NULL LIMIT 1
+                SELECT pi.user_id::text AS user_id
+                FROM phone_identities pi
+                JOIN users u ON u.id = pi.user_id
+                WHERE pi.real_phone = :p AND pi.revoked_at IS NULL
+                LIMIT 1
                 """
             ),
             {"p": real_phone},
@@ -359,25 +428,7 @@ async def _get_identity_from_db(user_id: str) -> dict | None:
 
 
 async def _assert_phone_is_free(real_phone: str, requesting_user_id: str) -> None:
-    try:
-        cached = await get_json(redis_keys().phone_owner(real_phone))
-    except Exception:
-        cached = None
-    owner_id = cached.get("user_id") if cached else None
-
-    if not owner_id and async_session_maker:
-        async with async_session_maker() as session:
-            result = await session.execute(
-                text(
-                    """
-                    SELECT user_id::text AS user_id FROM phone_identities
-                    WHERE real_phone = :p AND revoked_at IS NULL LIMIT 1
-                    """
-                ),
-                {"p": real_phone},
-            )
-            row = result.mappings().first()
-            owner_id = str(row["user_id"]) if row else None
+    owner_id = await _owner_user_id_for_phone(real_phone)
 
     if owner_id and owner_id != requesting_user_id:
         raise HTTPException(
@@ -410,29 +461,39 @@ async def _persist_binding(
         )
 
     async with async_session_maker() as session:
-        result = await session.execute(
-            text(
-                """
-                INSERT INTO phone_identities
-                    (user_id, real_phone, real_phone_hash, trust_level,
-                     verification_method, hardware_id, country_code)
-                VALUES
-                    (CAST(:user_id AS uuid), :real_phone, :phone_hash, :trust_level,
-                     :method, :hardware_id, CAST(:country_code AS VARCHAR(5)))
-                ON CONFLICT (user_id) DO NOTHING
-                RETURNING id, bound_at
-                """
-            ),
-            {
-                "user_id": user_id,
-                "real_phone": real_phone,
-                "phone_hash": phone_hash,
-                "trust_level": trust_level.value,
-                "method": method.value,
-                "hardware_id": hardware_id,
-                "country_code": iso_cc,
-            },
-        )
+        try:
+            result = await session.execute(
+                text(
+                    """
+                    INSERT INTO phone_identities
+                        (user_id, real_phone, real_phone_hash, trust_level,
+                         verification_method, hardware_id, country_code)
+                    VALUES
+                        (CAST(:user_id AS uuid), :real_phone, :phone_hash, :trust_level,
+                         :method, :hardware_id, CAST(:country_code AS VARCHAR(5)))
+                    ON CONFLICT (user_id) WHERE revoked_at IS NULL DO NOTHING
+                    RETURNING id, bound_at
+                    """
+                ),
+                {
+                    "user_id": user_id,
+                    "real_phone": real_phone,
+                    "phone_hash": phone_hash,
+                    "trust_level": trust_level.value,
+                    "method": method.value,
+                    "hardware_id": hardware_id,
+                    "country_code": iso_cc,
+                },
+            )
+        except IntegrityError:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "This phone number is already linked to another account.",
+                    "code": "PHONE_ALREADY_BOUND",
+                },
+            )
         row = result.mappings().first()
         identity_id = None
         if row:

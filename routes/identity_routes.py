@@ -9,7 +9,15 @@ from routes.auth_routes import get_current_user
 from services.identity import get_identity_settings
 from services.identity import identity_service
 from services.identity.challenge_service import generate_challenge
-from services.identity.rate_limiter import check_limits
+from services.identity.delivery_receipts import (
+    handle_plivo_webhook,
+    handle_telnyx_webhook,
+    handle_twilio_webhook,
+    verify_plivo_signature,
+    verify_telnyx_signature,
+    verify_twilio_signature,
+)
+from services.identity.rate_limiter import check_lookup_limits
 from services.identity.schemas import (
     BindPhoneRequest,
     BindPhoneResponse,
@@ -60,7 +68,7 @@ async def get_attest_challenge(
     user: User = Depends(require_email_verified_user),
 ):
     _ensure_identity_enabled()
-    await check_limits(_ip(request), None, str(user.id))
+    await check_lookup_limits(_ip(request), str(user.id))
     challenge = await generate_challenge(str(user.id))
     return {"challenge": challenge}
 
@@ -118,6 +126,44 @@ async def resend_otp(
         region=body.region,
     )
     return ResendOTPResponse(request_id=request_id)
+
+
+@router.post(
+    "/webhooks/telnyx",
+    summary="Record Telnyx SMS delivery receipts",
+    include_in_schema=False,
+)
+async def telnyx_delivery_webhook(request: Request):
+    raw_body = await request.body()
+    verify_telnyx_signature(
+        raw_body,
+        request.headers.get("telnyx-signature-ed25519"),
+        request.headers.get("telnyx-timestamp"),
+    )
+    return await handle_telnyx_webhook(raw_body)
+
+
+@router.post(
+    "/webhooks/twilio",
+    summary="Record Twilio SMS delivery receipts",
+    include_in_schema=False,
+)
+async def twilio_delivery_webhook(request: Request):
+    raw_body = await request.body()
+    pairs = verify_twilio_signature(raw_body, request.headers.get("x-twilio-signature"))
+    return await handle_twilio_webhook(pairs)
+
+
+@router.post(
+    "/webhooks/plivo",
+    summary="Record Plivo SMS delivery receipts",
+    include_in_schema=False,
+)
+async def plivo_delivery_webhook(request: Request):
+    raw_body = await request.body()
+    headers = {key.lower(): value for key, value in request.headers.items()}
+    pairs = verify_plivo_signature(raw_body, headers)
+    return await handle_plivo_webhook(pairs)
 
 
 @router.get("/me", response_model=IdentityResponse, summary="Current user's phone identity")

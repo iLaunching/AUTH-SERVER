@@ -74,6 +74,9 @@ async def lifespan(app: FastAPI):
         database_available = await init_database()
         if database_available:
             logger.info("Database initialized successfully")
+            from services.identity.schema import ensure_identity_schema
+
+            await ensure_identity_schema()
         else:
             logger.warning("Running without database - using in-memory storage")
     except Exception as e:
@@ -87,8 +90,22 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("Redis initialization failed - continuing without cache", error=str(e))
     
+    delivery_poll_task = None
+    if database_available:
+        import asyncio
+        from services.identity.delivery_poll import delivery_poll_loop
+
+        delivery_poll_task = asyncio.create_task(delivery_poll_loop())
+
     yield
-    
+
+    if delivery_poll_task is not None:
+        delivery_poll_task.cancel()
+        try:
+            await delivery_poll_task
+        except BaseException:
+            pass
+
     # Shutdown
     logger.info("Shutting down Auth API server...")
     await close_database()
