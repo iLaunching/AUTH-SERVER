@@ -52,6 +52,22 @@ class FakeRedis:
     async def sismember(self, key: str, value: str) -> bool:
         return value in self.sets.get(key, set())
 
+    async def srem(self, key: str, value: str) -> None:
+        self.sets.get(key, set()).discard(value)
+
+    async def smembers(self, key: str) -> set[str]:
+        return set(self.sets.get(key, set()))
+
+    async def delete(self, key: str) -> None:
+        self.sets.pop(key, None)
+        self.hashes.pop(key, None)
+
+    async def sadd(self, key: str, *values: str) -> None:
+        self.sets.setdefault(key, set()).update(values)
+
+    async def hdel(self, key: str, field: str) -> None:
+        self.hashes.get(key, {}).pop(field, None)
+
 
 class RoomMembershipTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -124,6 +140,28 @@ class RoomMembershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(roster_ids, {CREATOR, PEER, OTHER})
         stored = json.loads(self.redis.hashes[f"sma:room:invites:{PEER}"][ROOM])
         self.assertEqual(stored["members"], invite["members"])
+
+    async def test_leave_removes_member_and_keeps_the_others(self) -> None:
+        await self._register(CREATOR, [])
+        await self._register(CREATOR, [PEER, OTHER])
+        result = await room_membership.leave_room(PEER, ROOM)
+        self.assertEqual(result["member_user_ids"], sorted([CREATOR, OTHER]))
+        self.assertFalse(await room_membership.is_member(ROOM, PEER))
+        self.assertTrue(await room_membership.is_member(ROOM, CREATOR))
+        self.assertTrue(await room_membership.is_member(ROOM, OTHER))
+        self.assertEqual(await room_membership.list_pending_invites(PEER), [])
+
+    async def test_last_member_leave_keeps_acl_closed(self) -> None:
+        await self._register(CREATOR, [])
+        result = await room_membership.leave_room(CREATOR, ROOM)
+        self.assertEqual(result["member_user_ids"], [])
+        self.assertFalse(await room_membership.is_member(ROOM, CREATOR))
+        self.assertIn(ROOM, "".join(self.redis.sets.keys()))
+        acl = self.redis.sets[f"sma:acl:members:{ROOM}"]
+        self.assertEqual(acl, {"__deleted__"})
+        with self.assertRaises(HTTPException) as raised:
+            await self._register(STRANGER, [STRANGER])
+        self.assertEqual(raised.exception.status_code, 403)
 
 
 if __name__ == "__main__":

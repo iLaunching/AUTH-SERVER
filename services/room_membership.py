@@ -22,6 +22,7 @@ from config.database import get_redis
 logger = structlog.get_logger()
 
 INVITE_TTL_SECS = 86_400 * 30  # 30 days
+_DELETED_ACL_SENTINEL = "__deleted__"
 
 # Create the member set when the room is new. Otherwise require the caller to
 # already belong, then add people without removing anyone who is already a member.
@@ -125,7 +126,11 @@ async def register_room_membership(
             ) from exc
         raise
 
-    members = {str(uid) for uid in (raw_members or [])}
+    members = {
+        str(uid)
+        for uid in (raw_members or [])
+        if str(uid) != _DELETED_ACL_SENTINEL
+    }
     members.add(creator_user_id)
 
     invited_by_phone: str | None = None
@@ -223,6 +228,37 @@ async def list_pending_invites(user_id: str) -> list[dict[str, Any]]:
         except (TypeError, json.JSONDecodeError):
             continue
     return out
+
+
+async def leave_room(user_id: str, room_id: str) -> dict[str, Any]:
+    """Remove this user from the room ACL and clear their pending invite.
+
+    An empty member set is replaced with a tombstone so the mesh ACL key stays
+    present. A missing ACL key is treated as open by sma-router.
+    """
+    user_id = _parse_uuid(user_id, "user_id")
+    room_id = _parse_uuid(room_id, "room_id")
+    client = await get_redis()
+    if not client:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "Redis unavailable.", "code": "REDIS_UNAVAILABLE"},
+        )
+
+    acl = _acl_key(room_id)
+    await client.srem(acl, user_id)
+    remaining = await client.smembers(acl)
+    live_members = {str(uid) for uid in (remaining or []) if str(uid) != _DELETED_ACL_SENTINEL}
+    if not live_members:
+        await client.delete(acl)
+        await client.sadd(acl, _DELETED_ACL_SENTINEL)
+
+    await client.hdel(_invites_key(user_id), room_id)
+    logger.info("room member left", room_id=room_id, user_id=user_id, remaining=len(live_members))
+    return {
+        "room_id": room_id,
+        "member_user_ids": sorted(live_members),
+    }
 
 
 async def ack_invite(user_id: str, room_id: str) -> None:

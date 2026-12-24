@@ -120,3 +120,13 @@ async def list_invites(user: User = Depends(get_current_user)):
 async def ack_invite(body: AckInviteRequest, user: User = Depends(get_current_user)):
     await room_membership.ack_invite(str(user.id), body.room_id)
     return {"status": "ok"}
+
+
+class LeaveRoomRequest(BaseModel):
+    room_id: str
+
+
+@router.post("/leave", summary="Leave a room and clear this user's invite")
+async def leave_room(body: LeaveRoomRequest, user: User = Depends(get_current_user)):
+    result = await room_membership.leave_room(str(user.id), body.room_id)
+    return {"status": "ok", **result}
