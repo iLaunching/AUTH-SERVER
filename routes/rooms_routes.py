@@ -13,6 +13,12 @@ from services import room_membership
 router = APIRouter(prefix="/rooms", tags=["rooms"])
 
 
+class RoomMemberInviteBody(BaseModel):
+    user_id: str
+    display_name: str = ""
+    role: str = "member"
+
+
 class RegisterRoomMembersRequest(BaseModel):
     room_id: str
     member_user_ids: list[str] = Field(default_factory=list)
@@ -24,6 +30,7 @@ class RegisterRoomMembersRequest(BaseModel):
     invited_by_display_name: str = ""
     invited_by_poster_config: str | None = None
     invited_by_poster_text_values: str | None = None
+    members: list[RoomMemberInviteBody] = Field(default_factory=list)
 
     @field_validator("room_id", "room_key_b64")
     @classmethod
@@ -53,6 +60,7 @@ class RoomInviteItem(BaseModel):
     invited_by_phone: str | None = None
     invited_by_poster_config: str | None = None
     invited_by_poster_text_values: str | None = None
+    members: list[RoomMemberInviteBody] = Field(default_factory=list)
 
 
 class RoomInvitesResponse(BaseModel):
@@ -85,6 +93,7 @@ async def register_members(
         invited_by_display_name=body.invited_by_display_name,
         invited_by_poster_config=body.invited_by_poster_config,
         invited_by_poster_text_values=body.invited_by_poster_text_values,
+        members_roster=[member.model_dump() for member in body.members],
     )
     return RegisterRoomMembersResponse(**result)
 
@@ -96,7 +105,14 @@ async def register_members(
 )
 async def list_invites(user: User = Depends(get_current_user)):
     raw = await room_membership.list_pending_invites(str(user.id))
-    invites = [RoomInviteItem(**item) for item in raw if "room_id" in item and "room_key_b64" in item]
+    invites: list[RoomInviteItem] = []
+    for item in raw:
+        if "room_id" not in item or "room_key_b64" not in item:
+            continue
+        try:
+            invites.append(RoomInviteItem(**item))
+        except Exception:
+            continue
     return RoomInvitesResponse(invites=invites)
 
 

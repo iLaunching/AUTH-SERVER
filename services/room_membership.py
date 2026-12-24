@@ -23,6 +23,26 @@ logger = structlog.get_logger()
 
 INVITE_TTL_SECS = 86_400 * 30  # 30 days
 
+# Create the member set when the room is new. Otherwise require the caller to
+# already belong, then add people without removing anyone who is already a member.
+_REGISTER_ACL_LUA = """
+local acl = KEYS[1]
+local caller = ARGV[1]
+if redis.call('EXISTS', acl) == 1 then
+  if redis.call('SISMEMBER', acl, caller) == 0 then
+    return {err = 'NOT_A_MEMBER'}
+  end
+else
+  redis.call('SADD', acl, caller)
+end
+for i = 2, #ARGV do
+  if ARGV[i] ~= '' then
+    redis.call('SADD', acl, ARGV[i])
+  end
+end
+return redis.call('SMEMBERS', acl)
+"""
+
 
 def _acl_key(room_id: str) -> str:
     return f"sma:acl:members:{room_id}"
@@ -42,6 +62,14 @@ def _parse_uuid(value: str, label: str) -> str:
         ) from exc
 
 
+def _roster_entry(user_id: str, display_name: str = "", role: str = "member") -> dict[str, str]:
+    return {
+        "user_id": user_id,
+        "display_name": display_name.strip(),
+        "role": (role or "member").strip() or "member",
+    }
+
+
 async def register_room_membership(
     *,
     room_id: str,
@@ -55,12 +83,19 @@ async def register_room_membership(
     invited_by_display_name: str = "",
     invited_by_poster_config: str | None = None,
     invited_by_poster_text_values: str | None = None,
+    members_roster: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Replace ACL set for room and enqueue invites for non-creator members."""
+    """Add members to the room ACL and enqueue invites. Existing members stay."""
     room_id = _parse_uuid(room_id, "room_id")
     creator_user_id = _parse_uuid(creator_user_id, "creator_user_id")
-    members = {_parse_uuid(uid, "member_user_id") for uid in member_user_ids}
-    members.add(creator_user_id)
+    requested = []
+    seen_requested: set[str] = set()
+    for raw in member_user_ids:
+        user_id = _parse_uuid(raw, "member_user_id")
+        if user_id in seen_requested:
+            continue
+        seen_requested.add(user_id)
+        requested.append(user_id)
 
     if not room_key_b64 or not room_key_b64.strip():
         raise HTTPException(
@@ -76,10 +111,22 @@ async def register_room_membership(
         )
 
     acl = _acl_key(room_id)
-    # Replace membership set atomically-ish: delete then sadd.
-    await client.delete(acl)
-    if members:
-        await client.sadd(acl, *members)
+    try:
+        raw_members = await client.eval(_REGISTER_ACL_LUA, 1, acl, creator_user_id, *requested)
+    except Exception as exc:
+        message = str(exc)
+        if "NOT_A_MEMBER" in message:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "Only a room member can update this room.",
+                    "code": "NOT_A_MEMBER",
+                },
+            ) from exc
+        raise
+
+    members = {str(uid) for uid in (raw_members or [])}
+    members.add(creator_user_id)
 
     invited_by_phone: str | None = None
     try:
@@ -98,6 +145,29 @@ async def register_room_membership(
     if poster_text in ("", "{}"):
         poster_text = None
 
+    roster_by_id: dict[str, dict[str, str]] = {}
+    for raw in members_roster or []:
+        user_id = str(raw.get("user_id") or "").strip()
+        try:
+            user_id = _parse_uuid(user_id, "member_user_id")
+        except HTTPException:
+            continue
+        roster_by_id[user_id] = _roster_entry(
+            user_id,
+            str(raw.get("display_name") or ""),
+            str(raw.get("role") or "member"),
+        )
+    for user_id in sorted(members):
+        roster_by_id.setdefault(
+            user_id,
+            _roster_entry(
+                user_id,
+                display if user_id == creator_user_id else "",
+                "owner" if user_id == creator_user_id else "member",
+            ),
+        )
+    roster = [roster_by_id[user_id] for user_id in sorted(roster_by_id)]
+
     now = datetime.now(timezone.utc).isoformat()
     invite_payload: dict[str, Any] = {
         "room_id": room_id,
@@ -110,6 +180,7 @@ async def register_room_membership(
         "member_can_send_messages": member_can_send_messages,
         "member_can_add_members": member_can_add_members,
         "created_at": now,
+        "members": roster,
     }
     if poster_config:
         invite_payload["invited_by_poster_config"] = poster_config
@@ -118,7 +189,7 @@ async def register_room_membership(
     body = json.dumps(invite_payload)
 
     invited: list[str] = []
-    for uid in members:
+    for uid in requested:
         if uid == creator_user_id:
             continue
         key = _invites_key(uid)
