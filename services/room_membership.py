@@ -202,6 +202,18 @@ async def register_room_membership(
         await client.expire(key, INVITE_TTL_SECS)
         invited.append(uid)
 
+    if invited:
+        try:
+            from services.push_delivery import publish_invite_push
+
+            await publish_invite_push(
+                user_ids=invited,
+                room_id=room_id,
+                sender_id=creator_user_id,
+            )
+        except Exception as exc:
+            logger.warning("invite push skipped", room_id=room_id, error=str(exc))
+
     logger.info(
         "room membership registered",
         room_id=room_id,

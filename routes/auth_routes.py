@@ -851,18 +851,25 @@ async def logout(
         if payload:
             session_id = payload.get("session_id")
             
-            # Revoke session
+            # Revoke session only when the presented refresh token still matches.
             result = await db.execute(
                 select(UserSession).where(UserSession.session_id == session_id)
             )
             session = result.scalar_one_or_none()
             
             if session:
-                session.revoked = True
-                session.revoked_at = datetime.utcnow()
-                await db.commit()
-                
-                logger.info("User logged out", session_id=session_id)
+                accepted, _used_grace = refresh_token_accepted(
+                    refresh_data.refresh_token,
+                    session.refresh_token_hash,
+                    session.device_info,
+                )
+                if accepted:
+                    session.revoked = True
+                    session.revoked_at = datetime.utcnow()
+                    await db.commit()
+                    logger.info("User logged out", session_id=session_id)
+                else:
+                    logger.warning("Logout ignored — refresh token hash mismatch", session_id=session_id)
         
         return {"message": "Logged out successfully"}
         
@@ -890,6 +897,22 @@ async def logout_all_devices(
             return {"message": "Logged out successfully", "revoked": 0}
 
         user_id = payload.get("sub")
+        session_id = payload.get("session_id")
+        current = await db.execute(
+            select(UserSession).where(UserSession.session_id == session_id)
+        )
+        current_session = current.scalar_one_or_none()
+        if current_session is None:
+            return {"message": "Logged out successfully", "revoked": 0}
+        accepted, _used_grace = refresh_token_accepted(
+            refresh_data.refresh_token,
+            current_session.refresh_token_hash,
+            current_session.device_info,
+        )
+        if not accepted:
+            logger.warning("Logout-all ignored — refresh token hash mismatch", session_id=session_id)
+            return {"message": "Logged out successfully", "revoked": 0}
+
         result = await db.execute(
             select(UserSession).where(
                 UserSession.user_id == user_id,

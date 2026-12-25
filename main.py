@@ -17,7 +17,7 @@ import structlog
 from config.database import init_database, init_redis, close_database, check_database_health, check_redis_health, get_db
 
 # Phase 2: Import authentication utilities
-from auth.jwt_manager import JWTManager
+from auth.jwt_manager import JWTManager, REFRESH_TOKEN_EXPIRE_DAYS
 from auth.password_handler import PasswordHandler
 from auth.token_claims import synapse_claims_from_profile, synapse_claims_from_user
 
@@ -32,6 +32,7 @@ from routes.oauth_routes import router as oauth_router
 from routes.auth_routes import router as auth_router
 from routes.identity_routes import router as identity_router
 from routes.rooms_routes import router as rooms_router
+from routes.devices_routes import router as devices_router
 
 # Configure structured logging
 structlog.configure(
@@ -75,8 +76,10 @@ async def lifespan(app: FastAPI):
         if database_available:
             logger.info("Database initialized successfully")
             from services.identity.schema import ensure_identity_schema
+            from services.push_schema import ensure_push_schema
 
             await ensure_identity_schema()
+            await ensure_push_schema()
         else:
             logger.warning("Running without database - using in-memory storage")
     except Exception as e:
@@ -91,11 +94,15 @@ async def lifespan(app: FastAPI):
         logger.warning("Redis initialization failed - continuing without cache", error=str(e))
     
     delivery_poll_task = None
+    push_job_task = None
+    import asyncio
     if database_available:
-        import asyncio
         from services.identity.delivery_poll import delivery_poll_loop
 
         delivery_poll_task = asyncio.create_task(delivery_poll_loop())
+        from services.push_delivery import push_job_loop
+
+        push_job_task = asyncio.create_task(push_job_loop())
 
     yield
 
@@ -103,6 +110,12 @@ async def lifespan(app: FastAPI):
         delivery_poll_task.cancel()
         try:
             await delivery_poll_task
+        except BaseException:
+            pass
+    if push_job_task is not None:
+        push_job_task.cancel()
+        try:
+            await push_job_task
         except BaseException:
             pass
 
@@ -159,6 +172,8 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(identity_router, prefix="/api/v1")
 # Phase 7b room membership ACL + pending invites
 app.include_router(rooms_router, prefix="/api/v1")
+# APNs device token registration
+app.include_router(devices_router, prefix="/api/v1")
 
 @app.get("/")
 async def root():
@@ -334,7 +349,7 @@ async def signup(signup_data: SignupRequest, request: Request):
                         device_info=device_info,
                         ip_address=ip_address,
                         user_agent=request.headers.get("User-Agent", ""),
-                        expires_at=datetime.utcnow() + timedelta(days=30)
+                        expires_at=datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
                     )
                     db.add(session)
                     await db.flush()
@@ -501,7 +516,7 @@ async def login(login_data: LoginRequest, request: Request):
                         device_info=device_info,
                         ip_address=ip_address,
                         user_agent=user_agent,
-                        expires_at=datetime.utcnow() + timedelta(days=30)
+                        expires_at=datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
                     )
                     db.add(session)
                     await db.flush()

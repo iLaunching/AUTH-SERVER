@@ -103,7 +103,8 @@ Optional:
 - `REDIS_URL` - Redis connection string (for caching)
 - `JWT_SECRET_KEY` - Custom JWT secret (default provided)
 - `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` - Token expiry (default: 15)
-- `JWT_REFRESH_TOKEN_EXPIRE_DAYS` - Refresh token expiry (default: 30)
+- `JWT_REFRESH_TOKEN_EXPIRE_DAYS` - Refresh token expiry (default: 365, sliding on each refresh)
+- `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`, `APNS_AUTH_KEY`, `APNS_USE_SANDBOX` - required before live iOS banners send. Leave unset to skip APNs.
 
 ---
 

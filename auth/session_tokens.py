@@ -17,7 +17,7 @@ from auth.password_handler import PasswordHandler
 
 SHA256_PREFIX = "sha256:"
 # How long the previous refresh hash stays valid after rotation (concurrent client race).
-PREVIOUS_REFRESH_GRACE_SECS = 90
+PREVIOUS_REFRESH_GRACE_SECS = 86_400
 PREV_HASH_KEY = "_prev_rt_hash"
 PREV_UNTIL_KEY = "_prev_rt_until"
 

@@ -35,6 +35,55 @@ def generate_state() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _oauth_device_info(request: Request, device_id: Optional[str], platform: str) -> dict:
+    info = {
+        "user_agent": request.headers.get("User-Agent", ""),
+        "platform": platform,
+    }
+    cleaned = (device_id or "").strip()
+    if cleaned:
+        info["device_id"] = cleaned
+    return info
+
+
+async def _create_oauth_session(
+    db,
+    user_id,
+    request: Request,
+    device_id: Optional[str],
+) -> UserSession:
+    """Create or reuse a device-bound OAuth session, matching password login."""
+    from routes.auth_routes import upsert_device_session
+    from models.user import User
+    from sqlalchemy import select
+
+    cleaned = (device_id or "").strip() or None
+    platform = "ios" if cleaned else "web"
+    if cleaned:
+        result = await db.execute(select(User).where(User.id == user_id))
+        user = result.scalar_one_or_none()
+        if user is not None:
+            return await upsert_device_session(
+                db,
+                user,
+                request,
+                device_id=cleaned,
+                platform=platform,
+            )
+
+    session = UserSession(
+        user_id=user_id,
+        refresh_token_hash="",
+        device_info=_oauth_device_info(request, cleaned, platform),
+        ip_address=request.headers.get("X-Forwarded-For", "unknown"),
+        user_agent=request.headers.get("User-Agent", ""),
+        expires_at=datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+    db.add(session)
+    await db.flush()
+    return session
+
+
 def validate_state(state: str) -> bool:
     """Validate that a state token exists and hasn't expired"""
     if state not in oauth_states:
@@ -70,6 +119,7 @@ async def google_login(
     request: Request,
     redirect_url: Optional[str] = None,
     login_hint: Optional[str] = None,
+    device_id: Optional[str] = None,
 ):
     """
     Initiate Google OAuth login flow
@@ -94,7 +144,8 @@ async def google_login(
     state = generate_state()
     oauth_states[state] = {
         'created_at': datetime.utcnow(),
-        'redirect_url': effective_redirect
+        'redirect_url': effective_redirect,
+        'device_id': (device_id or "").strip() or None,
     }
     
     # Clean up old states
@@ -208,19 +259,12 @@ async def google_callback(
                 )
                 
                 # Create session and generate JWT tokens
-                ip_address = request.headers.get("X-Forwarded-For", "unknown")
-                user_agent = request.headers.get("User-Agent", "")
-                
-                session = UserSession(
-                    user_id=user_dict['id'],
-                    refresh_token_hash="",
-                    device_info={'user_agent': user_agent, 'platform': 'web'},
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    expires_at=datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+                session = await _create_oauth_session(
+                    db,
+                    user_dict['id'],
+                    request,
+                    state_data.get('device_id'),
                 )
-                db.add(session)
-                await db.flush()
                 
                 # Generate JWT tokens
                 extra = await synapse_claims_for_user_id(db, user_dict["id"])
@@ -298,7 +342,11 @@ async def google_callback(
 # ============================================
 
 @router.get("/facebook/login")
-async def facebook_login(request: Request, redirect_url: Optional[str] = None):
+async def facebook_login(
+    request: Request,
+    redirect_url: Optional[str] = None,
+    device_id: Optional[str] = None,
+):
     """
     Initiate Facebook OAuth login flow
     
@@ -321,7 +369,8 @@ async def facebook_login(request: Request, redirect_url: Optional[str] = None):
     state = generate_state()
     oauth_states[state] = {
         'created_at': datetime.utcnow(),
-        'redirect_url': effective_redirect
+        'redirect_url': effective_redirect,
+        'device_id': (device_id or "").strip() or None,
     }
     
     # Clean up old states
@@ -424,19 +473,12 @@ async def facebook_callback(
                 )
                 
                 # Create session and generate JWT tokens
-                ip_address = request.headers.get("X-Forwarded-For", "unknown")
-                user_agent = request.headers.get("User-Agent", "")
-                
-                session = UserSession(
-                    user_id=user_dict['id'],
-                    refresh_token_hash="",
-                    device_info={'user_agent': user_agent, 'platform': 'web'},
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    expires_at=datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+                session = await _create_oauth_session(
+                    db,
+                    user_dict['id'],
+                    request,
+                    state_data.get('device_id'),
                 )
-                db.add(session)
-                await db.flush()
                 
                 # Generate JWT tokens
                 extra = await synapse_claims_for_user_id(db, user_dict["id"])
@@ -514,7 +556,11 @@ async def facebook_callback(
 # ============================================
 
 @router.get("/microsoft/login")
-async def microsoft_login(request: Request, redirect_url: Optional[str] = None):
+async def microsoft_login(
+    request: Request,
+    redirect_url: Optional[str] = None,
+    device_id: Optional[str] = None,
+):
     """
     Initiate Microsoft OAuth login flow
     
@@ -537,7 +583,8 @@ async def microsoft_login(request: Request, redirect_url: Optional[str] = None):
     state = generate_state()
     oauth_states[state] = {
         'created_at': datetime.utcnow(),
-        'redirect_url': effective_redirect
+        'redirect_url': effective_redirect,
+        'device_id': (device_id or "").strip() or None,
     }
     
     # Clean up old states
@@ -644,19 +691,12 @@ async def microsoft_callback(
                 )
                 
                 # Create session and generate JWT tokens
-                ip_address = request.headers.get("X-Forwarded-For", "unknown")
-                user_agent = request.headers.get("User-Agent", "")
-                
-                session = UserSession(
-                    user_id=user_dict['id'],
-                    refresh_token_hash="",
-                    device_info={'user_agent': user_agent, 'platform': 'web'},
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    expires_at=datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+                session = await _create_oauth_session(
+                    db,
+                    user_dict['id'],
+                    request,
+                    state_data.get('device_id'),
                 )
-                db.add(session)
-                await db.flush()
                 
                 # Generate JWT tokens
                 extra = await synapse_claims_for_user_id(db, user_dict["id"])

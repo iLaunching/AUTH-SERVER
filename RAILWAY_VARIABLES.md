@@ -14,8 +14,19 @@ REDIS_URL="redis://default:YtfvDgmjvFQXKUVVXJCscNRSbQxtumLz@shinkansen.proxy.rlw
 ```bash
 JWT_SECRET_KEY="fgN9zdVoZGRbZNXXzE0cPt2vLn1_H2_E82lqFjrhPq51FV02oXksUDeklrPY30AIuKpSYsqKc0fRiI8xaGjjXQ"
 ACCESS_TOKEN_EXPIRE_MINUTES="15"
-REFRESH_TOKEN_EXPIRE_DAYS="30"
+REFRESH_TOKEN_EXPIRE_DAYS="365"
+JWT_REFRESH_TOKEN_EXPIRE_DAYS="365"
 ```
+
+### APNs (required before live message/invite banners)
+```bash
+APNS_KEY_ID=""
+APNS_TEAM_ID=""
+APNS_BUNDLE_ID="com.ilaunching.app"
+APNS_AUTH_KEY=""
+APNS_USE_SANDBOX="true"
+```
+Leave the APNs values empty until the Apple `.p8` key is installed. Registration and stay-signed-in still work; banners stay off. Do not commit the key.
 
 ### Server Configuration
 ```bash
