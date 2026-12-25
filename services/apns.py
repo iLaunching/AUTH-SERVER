@@ -67,6 +67,7 @@ async def send_push(
     body: str,
     room_id: str,
     kind: str,
+    sender_id: Optional[str] = None,
     collapse_id: Optional[str] = None,
 ) -> str:
     """Return 'ok', 'unregistered', 'skipped', or 'error'."""
@@ -78,12 +79,16 @@ async def send_push(
         "aps": {
             "alert": {"title": title, "body": body},
             "sound": "default",
+            "mutable-content": 1,
             "content-available": 1,
             "thread-id": room_id,
         },
         "room_id": room_id,
         "kind": kind,
     }
+    cleaned_sender = (sender_id or "").strip()
+    if cleaned_sender:
+        payload["sender_id"] = cleaned_sender
     headers = {
         "authorization": f"bearer {_provider_token()}",
         "apns-topic": os.environ["APNS_BUNDLE_ID"],

@@ -145,6 +145,7 @@ class PushDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["token"], "peer-token")
         self.assertEqual(kwargs["room_id"], ROOM_ID)
         self.assertEqual(kwargs["kind"], "message")
+        self.assertEqual(kwargs["sender_id"], SENDER_ID)
         self.assertEqual(kwargs["body"], "New message")
 
     async def test_missing_apns_credentials_skip_send(self) -> None:
@@ -156,6 +157,7 @@ class PushDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 body="New message",
                 room_id=ROOM_ID,
                 kind="message",
+                sender_id=SENDER_ID,
             )
         self.assertEqual(result, "skipped")
 

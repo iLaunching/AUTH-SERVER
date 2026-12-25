@@ -113,6 +113,7 @@ def recipients_for_job(job: dict) -> list[str]:
 async def deliver_job(job: dict) -> list[str]:
     kind = str(job.get("kind") or "message")
     room_id = str(job.get("room_id") or "")
+    sender_id = str(job.get("sender_id") or "")
     user_ids = recipients_for_job(job)
     delivered: list[str] = []
     if not room_id or not user_ids:
@@ -127,6 +128,7 @@ async def deliver_job(job: dict) -> list[str]:
             body=body,
             room_id=room_id,
             kind=kind,
+            sender_id=sender_id,
             collapse_id=f"{kind}:{room_id}",
         )
         delivered.append(row["token"])
